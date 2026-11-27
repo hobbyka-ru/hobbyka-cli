@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { buildImageIndex, imageIndexStatus, ImageSearchError, searchImageIndex } from './image-search.mjs'
 
-const VERSION = '0.8.0'
+const VERSION = '0.9.0'
 const DEFAULT_BASE_URL = 'https://hobbyka.ru'
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_IMAGE_MODEL = 'timm/vit_large_patch16_siglip_384.v2_webli'
@@ -218,7 +218,7 @@ const buildGuidance = (profile, { command = 'help', outcome = 'ready' } = {}) =>
     { id: 'catalog', available: true, summary: 'Текстовый и локальный визуальный поиск, сравнение и чтение карточек товаров.', actions: ['search', 'product', 'image-index build', 'image-index status'] },
     { id: 'design_materials', available: true, summary: 'Запрос менеджеру на чертежи, 2D-, 3D-, BIM- и другие материалы по товару.', actions: ['materials request'], requirement: 'ФИО, телефон, email и явное согласие на обработку персональных данных.' },
     { id: 'access', available: true, summary: 'Вход через сайт, проверка режима и безопасное сохранение контакта.', actions: accessActions, requirement: accessActions.includes('contacts set') ? 'Сохранение контакта требует согласия пользователя.' : null },
-    { id: 'commercial_offers', available: true, create_available: offerCreateAvailable, summary: 'Создание и ведение коммерческих предложений.', supported_actions: ['offer create', 'offer status', 'offer list', 'offer revise', 'offer archive'], actions: uniqueOfferActions, requirement: offerRequirement },
+    { id: 'commercial_offers', available: true, create_available: offerCreateAvailable, summary: 'Создание и ведение коммерческих предложений.', supported_actions: ['offer preview', 'offer create', 'offer status', 'offer list', 'offer revise', 'offer archive'], actions: uniqueOfferActions, preview_requirement: 'Сервисный ключ offers.preview в HOBBYKA_OFFER_PREVIEW_TOKEN.', requirement: offerRequirement },
     { id: 'orders', available: access.authenticated, summary: 'Создание, просмотр, изменение и отмена своих заказов.', actions: access.authenticated ? ['order create', 'order list', 'order get', 'order update', 'order cancel'] : [], requirement: access.authenticated ? null : 'Вход через сайт Hobbyka.' },
     { id: 'admin_offers', available: access.mode === 'admin' && access.capabilities.admin_all_offers === true, summary: 'Чтение всех КП и подготовка «Трикапэ» для менеджера или администратора.', actions: access.mode === 'admin' && access.capabilities.admin_all_offers === true ? ['admin offers list', 'admin offers get', ...(tricapeAvailable ? ['offer tricape options', 'offer tricape create'] : [])] : [], requirement: access.mode === 'admin' && access.capabilities.admin_all_offers === true ? (tricapeAvailable ? null : 'Для «Трикапэ» дополнительно нужны scopes offers.admin.read и offers.pricing.write.') : 'Режим admin и capability admin_all_offers.' },
     { id: 'admin_orders', available: access.mode === 'admin' && access.capabilities.admin_all_orders === true, summary: 'Чтение всех заказов для менеджера или администратора.', actions: access.mode === 'admin' && access.capabilities.admin_all_orders === true ? ['admin orders list', 'admin orders get'] : [], requirement: access.mode === 'admin' && access.capabilities.admin_all_orders === true ? null : 'Режим admin и capability admin_all_orders.' },
@@ -298,11 +298,11 @@ const recommendation = (flags) => {
     : undefined
 }
 
-const request = async (baseUrl, route, { method = 'GET', body, token, idempotencyKey, privateInput = false } = {}) => {
+const request = async (baseUrl, route, { method = 'GET', body, token, idempotencyKey, privateInput = false, pdf = false } = {}) => {
   const controller = new AbortController()
   const timeoutMs = integer(process.env.HOBBYKA_TIMEOUT_MS, 'HOBBYKA_TIMEOUT_MS', { min: 1000, max: 120000, fallback: DEFAULT_TIMEOUT_MS })
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  const headers = { Accept: 'application/json', 'User-Agent': `hobbyka-cli/${VERSION}` }
+  const headers = { Accept: pdf ? 'application/pdf' : 'application/json', 'User-Agent': `hobbyka-cli/${VERSION}` }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (token) headers.Authorization = `Bearer ${token}`
   if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey
@@ -311,8 +311,21 @@ const request = async (baseUrl, route, { method = 'GET', body, token, idempotenc
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: controller.signal
+      signal: controller.signal,
+      redirect: pdf ? 'manual' : 'follow'
     })
+    if (pdf && response.ok) {
+      const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+      if (response.status !== 200 || type !== 'application/pdf') {
+        await response.body?.cancel()
+        throw new CliError('invalid_preview_pdf', 'Hobbyka не вернула PDF предпросмотра.', 5)
+      }
+      const bytes = Buffer.from(await response.arrayBuffer())
+      if (bytes.subarray(0, 5).toString() !== '%PDF-' || !bytes.subarray(-1024).toString().trimEnd().endsWith('%%EOF')) {
+        throw new CliError('invalid_preview_pdf', 'Hobbyka вернула повреждённый или неполный PDF предпросмотра.', 5)
+      }
+      return bytes
+    }
     const text = await response.text()
     let payload = null
     try { payload = text === '' ? null : JSON.parse(text) } catch { payload = null }
@@ -333,6 +346,33 @@ const request = async (baseUrl, route, { method = 'GET', body, token, idempotenc
   } finally {
     clearTimeout(timeout)
   }
+}
+
+const previewOffer = async (baseUrl, positionals, flags) => {
+  const allowedFlags = ['base-url', 'stdin', 'output']
+  if (positionals.length !== 2 || flags.stdin !== true || typeof flags.output !== 'string'
+      || Object.keys(flags).some((flag) => !allowedFlags.includes(flag))) {
+    throw new CliError('invalid_argument', 'Используйте offer preview --stdin --output <файл.pdf> и передайте JSON через стандартный ввод.', 2)
+  }
+  const file = path.resolve(scalar(flags.output, 'output', { required: true, max: 4096 }))
+  const token = scalar(process.env.HOBBYKA_OFFER_PREVIEW_TOKEN, 'HOBBYKA_OFFER_PREVIEW_TOKEN')
+  if (!token) {
+    throw new CliError('service_key_required', 'Задайте сервисный ключ с правом offers.preview в HOBBYKA_OFFER_PREVIEW_TOKEN.', 4)
+  }
+  const body = await readStdinJson()
+  const bytes = await request(baseUrl, '/api/partner/v1/commercial-offers/preview/', {
+    method: 'POST', body, token, privateInput: true, pdf: true
+  })
+  const temporary = path.join(path.dirname(file), `.hobbyka-preview-${randomUUID()}.tmp`)
+  try {
+    await writeFile(temporary, bytes, { mode: 0o600, flag: 'wx' })
+    await rename(temporary, file)
+  } catch {
+    throw new CliError('preview_output_unavailable', 'Не удалось сохранить PDF предпросмотра в указанный файл.', 5)
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {})
+  }
+  return { ok: true, command: 'offer preview', output: file, bytes: bytes.length }
 }
 
 const authorizationGate = (command = 'protected operation') => ({
@@ -465,6 +505,7 @@ const help = () => ({
     'auth status',
     'auth logout',
     'partner <login|complete|status|logout> (совместимый псевдоним auth)',
+    'offer preview --stdin --output <file.pdf> — PDF до сохранения КП; сервисный ключ из HOBBYKA_OFFER_PREVIEW_TOKEN',
     'offer create --items <product_id:quantity|variant:variant_id:quantity,...>',
     'offer status --public-id <id>',
     'offer list',
@@ -493,6 +534,7 @@ const main = async () => {
   if (flags.version || command === 'version') return { ok: true, version: VERSION }
 
   const baseUrl = normalizeBaseUrl(flags['base-url'] || process.env.HOBBYKA_BASE_URL)
+  if (command === 'offer' && action === 'preview') return previewOffer(baseUrl, positionals, flags)
   const state = await readState()
   const profile = profileFor(state, baseUrl)
 

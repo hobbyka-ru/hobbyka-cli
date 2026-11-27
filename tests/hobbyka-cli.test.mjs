@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -19,6 +19,67 @@ const run = (args, { env, input = '' } = {}) => new Promise((resolve, reject) =>
   child.on('error', reject)
   child.on('close', (code) => resolve({ code, stdout, stderr }))
   child.stdin.end(input)
+})
+
+test('Предпросмотр КП пишет только штатный PDF и сохраняет предыдущий файл при ошибке', async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'hobbyka-cli-offer-preview-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const file = path.join(directory, 'draft.pdf')
+  const stateFile = path.join(directory, 'state.json')
+  const token = 'preview-service-test-key'
+  const body = { items: [{ variant_id: 654, quantity: 2 }], contact: { email: 'private@example.test' }, terms: { prepayment_percent: 50 } }
+  const requests = []
+  let responseMode = 'pdf'
+  const server = createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    const offer = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null')
+    requests.push({ url: request.url, method: request.method, authorization: request.headers.authorization, accept: request.headers.accept, offer })
+    if (responseMode === 'denied') {
+      response.writeHead(403, { 'Content-Type': 'application/json' })
+      return response.end(JSON.stringify({ error: { code: 'insufficient_scope', message: body.contact.email } }))
+    }
+    if (responseMode === 'redirect') {
+      response.writeHead(307, { Location: '/api/partner/v1/commercial-offers/' })
+      return response.end()
+    }
+    if (responseMode === 'html') {
+      response.writeHead(200, { 'Content-Type': 'text/html' })
+      return response.end('<html>Login</html>')
+    }
+    response.writeHead(200, { 'Content-Type': 'application/pdf' })
+    const pdf = `%PDF-1.4\nquantity ${offer.items[0].quantity}`
+    return response.end(responseMode === 'invalid' ? pdf : `${pdf}\n%%EOF\n`)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const env = { HOBBYKA_BASE_URL: `http://127.0.0.1:${server.address().port}`, HOBBYKA_STATE_FILE: stateFile }
+  const args = ['offer', 'preview', '--stdin', '--output', file]
+  const missing = await run(args, { env })
+  assert.equal(JSON.parse(missing.stderr).error.code, 'service_key_required')
+  assert.equal(requests.length, 0)
+  env.HOBBYKA_OFFER_PREVIEW_TOKEN = token
+  const preview = () => run(args, { env, input: JSON.stringify(body) })
+  const first = await preview()
+  assert.equal(first.code, 0, first.stderr)
+  const firstPdf = '%PDF-1.4\nquantity 2\n%%EOF\n'
+  assert.deepEqual(JSON.parse(first.stdout), { ok: true, command: 'offer preview', output: file, bytes: Buffer.byteLength(firstPdf) })
+  assert.deepEqual(requests[0], { url: '/api/partner/v1/commercial-offers/preview/', method: 'POST', authorization: `Bearer ${token}`, accept: 'application/pdf', offer: body })
+  assert.equal(await readFile(file, 'utf8'), firstPdf)
+  assert.equal((await stat(file)).mode & 0o777, 0o600)
+  body.items[0].quantity = 3
+  assert.equal((await preview()).code, 0)
+  for (const [mode, code] of Object.entries({ denied: 'insufficient_scope', html: 'invalid_preview_pdf', invalid: 'invalid_preview_pdf', redirect: 'hobbyka_request_failed' })) {
+    responseMode = mode
+    const result = await preview()
+    assert.notEqual(result.code, 0)
+    assert.equal(JSON.parse(result.stderr).error.code, code)
+    assert.equal(result.stderr.includes(body.contact.email), false)
+    assert.equal(result.stderr.includes(token), false)
+    assert.equal(await readFile(file, 'utf8'), '%PDF-1.4\nquantity 3\n%%EOF\n')
+  }
+  assert.equal(requests.length, 6)
+  assert.deepEqual(await readdir(directory), ['draft.pdf'])
 })
 
 test('Hobbyka CLI по умолчанию использует основной сайт hobbyka.ru', async () => {
