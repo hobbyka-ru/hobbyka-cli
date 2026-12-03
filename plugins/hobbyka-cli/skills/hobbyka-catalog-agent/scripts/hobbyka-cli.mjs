@@ -7,7 +7,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { buildImageIndex, imageIndexStatus, ImageSearchError, searchImageIndex } from './image-search.mjs'
 
-const VERSION = '0.9.0'
+const VERSION = '0.10.0'
 const DEFAULT_BASE_URL = 'https://hobbyka.ru'
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_IMAGE_MODEL = 'timm/vit_large_patch16_siglip_384.v2_webli'
@@ -506,7 +506,7 @@ const help = () => ({
     'auth logout',
     'partner <login|complete|status|logout> (совместимый псевдоним auth)',
     'offer preview --stdin --output <file.pdf> — PDF до сохранения КП; сервисный ключ из HOBBYKA_OFFER_PREVIEW_TOKEN',
-    'offer create --items <product_id:quantity|variant:variant_id:quantity,...>',
+    'offer create --items <product_id:quantity|variant:variant_id:quantity,...> [--no-delivery | --delivery-method <method> [--delivery-city <city>] [--delivery-address <address>]]',
     'offer status --public-id <id>',
     'offer list',
     'offer revise --public-id <id> --expected-version <n> --items <product_id:quantity|variant:variant_id:quantity,...>',
@@ -819,6 +819,23 @@ const main = async () => {
     }
     const objectValues = Object.fromEntries(Object.entries(object).filter(([, value]) => value !== ''))
     if (Object.keys(objectValues).length) body.object = objectValues
+    const deliveryFields = ['delivery-method', 'delivery-city', 'delivery-address']
+    if (Object.hasOwn(flags, 'no-delivery') && (flags['no-delivery'] !== true || deliveryFields.some((field) => Object.hasOwn(flags, field)))) {
+      throw new CliError('invalid_argument', 'Для самовывоза используйте --no-delivery без параметров доставки.', 2)
+    }
+    if (deliveryFields.some((field) => Object.hasOwn(flags, field))) {
+      if (typeof flags['delivery-method'] !== 'string'
+          || deliveryFields.some((field) => Object.hasOwn(flags, field) && typeof flags[field] !== 'string')) {
+        throw new CliError('invalid_argument', 'Укажите способ доставки в --delivery-method. Город и адрес передаются строками.', 2)
+      }
+      const method = scalar(flags['delivery-method'], 'delivery-method', { required: true, max: 128 })
+      if (/^pickup(?:_|$)/i.test(method)) {
+        throw new CliError('invalid_argument', 'Для самовывоза используйте --no-delivery.', 2)
+      }
+      const city = scalar(flags['delivery-city'], 'delivery-city', { max: 255 })
+      const address = scalar(flags['delivery-address'], 'delivery-address', { max: 500 })
+      body.delivery = { method, ...(city && { city }), ...(address && { address }) }
+    }
     const partnerMode = authenticatedMode(profile)
     const data = await request(baseUrl, partnerMode ? '/api/partner/v1/commercial-offers/' : '/api/ai/v1/commercial-offers/', {
       method: 'POST',
